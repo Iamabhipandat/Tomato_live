@@ -162,7 +162,7 @@ public class DispatchService {
      * Atomic, deadlock-free offer acceptance using consistent lock order:
      * Order -> RiderProfile -> DispatchOffer.
      */
-    @Transactional
+    @Transactional(noRollbackFor = ApiException.class)
     public Map<String, Object> acceptOffer(String riderId, String offerId) {
         DispatchOffer initialOffer = offerRepository.findById(offerId)
                 .orElseThrow(() -> ApiException.notFound("Offer not found: " + offerId));

@@ -5,7 +5,7 @@ import jakarta.validation.constraints.NotBlank;
 
 public record SupportAskRequest(
         @NotBlank(message = "order_id is required")
-        @JsonAlias("orderId")
+        @JsonAlias({"orderId", "order_id"})
         String orderId,
 
         @NotBlank(message = "question is required")

@@ -297,9 +297,6 @@ public class OrderService {
             return;
         }
         String uid = principal.userIdAsString();
-        System.out.println("DEBUG userId = " + uid);
-        System.out.println("DEBUG restaurantId = " + order.getRestaurantId());
-        System.out.println("DEBUG hasRestaurantRole = " + principal.hasRole(UserRole.RESTAURANT));
         switch (targetStatus) {
             case ACCEPTED, READY -> {
                 if (!principal.hasRole(UserRole.RESTAURANT) || !uid.equals(order.getRestaurantId())) {
