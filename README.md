@@ -64,7 +64,7 @@ docker compose down -v
 Requires Java 17, PostgreSQL, and optionally Redis.
 
 ```bash
-export DB_URL='jdbc:postgresql://localhost:5432/Tomato_db'
+export DB_URL='jdbc:postgresql://localhost:5432/your_db_name'
 export DB_USERNAME='postgres'
 export DB_PASSWORD='your-password'
 export JWT_SECRET='base64-encoded-32-byte-secret'
