@@ -1,0 +1,383 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Tomato Live API",
+    "version": "1.0.0",
+    "description": "High-concurrency order dispatch, payment webhook verification, live rider tracking (SSE), and grounded AI support backend."
+  },
+  "servers": [
+    { "url": "/", "description": "Current server" }
+  ],
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT"
+      }
+    },
+    "schemas": {
+      "ApiError": {
+        "type": "object",
+        "properties": {
+          "status": { "type": "integer", "example": 409 },
+          "error": { "type": "string", "example": "Conflict" },
+          "message": { "type": "string", "example": "Illegal status transition from PLACED to READY" },
+          "timestamp": { "type": "string", "format": "date-time" }
+        }
+      },
+      "OrderResponse": {
+        "type": "object",
+        "required": ["id", "status", "total"],
+        "properties": {
+          "id": { "type": "string" },
+          "status": { "type": "string", "enum": ["PLACED", "ACCEPTED", "READY", "PICKED_UP", "DELIVERED", "CANCELLED"] },
+          "total": { "type": "number", "example": 299.5 },
+          "paymentStatus": { "type": "string", "enum": ["PENDING", "SUCCEEDED", "FAILED"] },
+          "customerId": { "type": "string" },
+          "restaurantId": { "type": "string" },
+          "riderId": { "type": "string", "nullable": true },
+          "pickupLat": { "type": "number" },
+          "pickupLng": { "type": "number" },
+          "dropoffLat": { "type": "number" },
+          "dropoffLng": { "type": "number" },
+          "etaSeconds": { "type": "integer", "nullable": true },
+          "delayReason": { "type": "string", "nullable": true },
+          "batched": { "type": "boolean" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "updatedAt": { "type": "string", "format": "date-time" }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/api/auth/register": {
+      "post": {
+        "summary": "Register a new customer account",
+        "tags": ["Auth"],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["name", "email", "password"],
+                "properties": {
+                  "name": { "type": "string" },
+                  "email": { "type": "string", "format": "email" },
+                  "password": { "type": "string", "minLength": 8 }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": { "description": "User created" },
+          "400": { "description": "Validation error" },
+          "409": { "description": "Email already exists" }
+        }
+      }
+    },
+    "/api/auth/login": {
+      "post": {
+        "summary": "Authenticate and obtain a JWT",
+        "tags": ["Auth"],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["email", "password"],
+                "properties": {
+                  "email": { "type": "string", "format": "email" },
+                  "password": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Returns accessToken, tokenType, userId, email, role" },
+          "401": { "description": "Invalid credentials" }
+        }
+      }
+    },
+    "/api/orders": {
+      "post": {
+        "summary": "Create an order (idempotent via Idempotency-Key header)",
+        "tags": ["Orders"],
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["restaurantId", "total"],
+                "properties": {
+                  "restaurantId": { "type": "string" },
+                  "total": { "type": "number", "minimum": 0.01 },
+                  "pickupLat": { "type": "number" },
+                  "pickupLng": { "type": "number" },
+                  "dropoffLat": { "type": "number" },
+                  "dropoffLng": { "type": "number" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": { "description": "Order created", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OrderResponse" } } } },
+          "200": { "description": "Idempotent replay returned existing order" },
+          "400": { "description": "Missing Idempotency-Key or invalid payload" },
+          "409": { "description": "Idempotency-Key reused with different payload or user" }
+        }
+      }
+    },
+    "/api/orders/{id}": {
+      "get": {
+        "summary": "Get order details",
+        "tags": ["Orders"],
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": { "description": "Order details", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OrderResponse" } } } },
+          "403": { "description": "Forbidden" },
+          "404": { "description": "Order not found" }
+        }
+      }
+    },
+    "/api/orders/{id}/status": {
+      "post": {
+        "summary": "Transition order status following strict state machine rules",
+        "description": "Legal transitions: PLACED->ACCEPTED (requires payment.succeeded), ACCEPTED->READY (queues async dispatch), READY->PICKED_UP (assigned rider), PICKED_UP->DELIVERED (assigned rider), plus cancellation rules.",
+        "tags": ["Orders"],
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["status"],
+                "properties": {
+                  "status": { "type": "string", "enum": ["ACCEPTED", "READY", "PICKED_UP", "DELIVERED", "CANCELLED"] },
+                  "reason": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Updated order" },
+          "409": { "description": "Illegal state transition or payment not succeeded" }
+        }
+      }
+    },
+    "/api/orders/{id}/track": {
+      "get": {
+        "summary": "Subscribe to live order tracking via Server-Sent Events (SSE)",
+        "description": "Emits snapshot, payment_succeeded, status_changed, order_assigned, rider_location (with live ETA), and heartbeat events. Supports Authorization Bearer header or ?token=<jwt> query param.",
+        "tags": ["Tracking"],
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "token", "in": "query", "required": false, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "text/event-stream SSE feed" }
+        }
+      }
+    },
+    "/api/payments/webhook": {
+      "post": {
+        "summary": "Receive HMAC-SHA256 signed payment webhook (idempotent & replay-protected)",
+        "tags": ["Payments"],
+        "parameters": [
+          {
+            "name": "X-Signature",
+            "in": "header",
+            "required": true,
+            "description": "Format: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, '<t>.<raw body>')>",
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["id", "type", "data"],
+                "properties": {
+                  "id": { "type": "string" },
+                  "type": { "type": "string", "example": "payment.succeeded" },
+                  "data": {
+                    "type": "object",
+                    "required": ["order_id", "amount"],
+                    "properties": {
+                      "order_id": { "type": "string" },
+                      "amount": { "type": "number" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Processed or duplicate event safely ignored" },
+          "400": { "description": "Invalid payload or amount mismatch" },
+          "401": { "description": "Missing, invalid, or expired signature" }
+        }
+      }
+    },
+    "/api/riders/{id}/location": {
+      "post": {
+        "summary": "Ingest high-frequency rider GPS location ping (stored in Redis GEO, offline after 60s silence)",
+        "tags": ["Riders"],
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["lat", "lng"],
+                "properties": {
+                  "lat": { "type": "number" },
+                  "lng": { "type": "number" },
+                  "timestamp": { "type": "integer", "description": "Optional unix seconds or ms" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Location stored and pushed to tracking subscribers" }
+        }
+      }
+    },
+    "/api/riders/{id}/offers": {
+      "get": {
+        "summary": "List active non-expired dispatch offers for a rider",
+        "tags": ["Riders"],
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": {
+            "description": "Returns {\"offers\": [{\"offer_id\", \"order_id\", ...}]}"
+          }
+        }
+      }
+    },
+    "/api/riders/{id}/offers/{offerId}/accept": {
+      "post": {
+        "summary": "Atomically accept a dispatch offer (locked: Order -> Rider -> Offer)",
+        "tags": ["Riders"],
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "offerId", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Offer accepted and order assigned" },
+          "409": { "description": "Offer expired, already assigned, or rider at full capacity" }
+        }
+      }
+    },
+    "/api/riders/{id}/offers/{offerId}/decline": {
+      "post": {
+        "summary": "Decline a dispatch offer and re-queue for next rider",
+        "tags": ["Riders"],
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "offerId", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Offer declined" }
+        }
+      }
+    },
+    "/api/support/ask": {
+      "post": {
+        "summary": "Grounded AI support answering status and delay questions via tool calls",
+        "tags": ["AI Support"],
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["order_id", "question"],
+                "properties": {
+                  "order_id": { "type": "string" },
+                  "question": { "type": "string", "example": "Why is my order late?" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Grounded answer with tool_calls trace and delay_reason classification" }
+        }
+      }
+    },
+    "/api/admin/dashboard": {
+      "get": {
+        "summary": "Admin ops dashboard with order counts, rider capacity, surge factor, and delay reasons",
+        "tags": ["Admin"],
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": { "description": "Live ops metrics" }
+        }
+      }
+    },
+    "/api/eval/actors": {
+      "post": {
+        "summary": "Bootstrap evaluation actors (enabled only when EVAL_ENABLED=true)",
+        "tags": ["Eval"],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "riders": { "type": "integer", "example": 5 },
+                  "restaurants": { "type": "integer", "example": 2 },
+                  "customers": { "type": "integer", "example": 3 },
+                  "near": {
+                    "type": "object",
+                    "properties": {
+                      "lat": { "type": "number", "example": 12.9716 },
+                      "lng": { "type": "number", "example": 77.5946 }
+                    }
+                  },
+                  "rider_capacity": { "type": "integer", "example": 2 }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Returns riders, restaurants, and customers with JWT tokens" },
+          "403": { "description": "Eval endpoint disabled" }
+        }
+      }
+    }
+  }
+}
